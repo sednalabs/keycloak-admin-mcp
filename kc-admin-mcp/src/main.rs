@@ -629,23 +629,11 @@ async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request<Body>) -> R
                     return forward_service(stateless, req).await;
                 }
                 let (_, body) = req.into_parts();
-                let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        return session_error(
-                            StatusCode::NOT_FOUND,
-                            "Invalid or expired session ID.",
-                            "Re-initialize with POST /mcp to obtain a new session id.",
-                            None,
-                        );
-                    }
-                };
-                return session_error(
-                    StatusCode::NOT_FOUND,
-                    "Invalid or expired session ID.",
-                    "Re-initialize with POST /mcp to obtain a new session id.",
-                    jsonrpc_request_id(&bytes),
-                );
+                return invalid_session_post_response(
+                    body,
+                    state.config.streamable_http.initialize_body_limit_bytes,
+                )
+                .await;
             }
 
             let (parts, body) = req.into_parts();
@@ -715,6 +703,26 @@ async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request<Body>) -> R
             None,
         ),
     }
+}
+
+/// Return the stale-session rejection without reading an unbounded request.
+///
+/// # Security
+/// The authenticated request body is still untrusted. Use the existing
+/// initialize-probe byte limit only to recover an optional JSON-RPC error id;
+/// on read failure/overflow preserve the HTTP 404 response without an id.
+/// This branch never forwards a tool call or logs its payload.
+async fn invalid_session_post_response(body: Body, limit_bytes: usize) -> Response<Body> {
+    let id = read_initialize_payload_bytes(body, limit_bytes)
+        .await
+        .ok()
+        .and_then(|bytes| jsonrpc_request_id(&bytes));
+    session_error(
+        StatusCode::NOT_FOUND,
+        "Invalid or expired session ID.",
+        "Re-initialize with POST /mcp to obtain a new session id.",
+        id,
+    )
 }
 
 fn session_error(
@@ -1000,6 +1008,30 @@ mod tests {
     fn jsonrpc_request_id_returns_none_for_non_jsonrpc_payload() {
         let payload = br#"{"status":"error","hint":"not jsonrpc"}"#;
         assert!(jsonrpc_request_id(payload).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_session_post_rejection_has_bounded_id_recovery() {
+        let payload = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}"#;
+        let response =
+            super::invalid_session_post_response(Body::from(payload), payload.len()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(response.into_body(), 4096).await.expect("bounded response");
+        let result: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(result["jsonrpc"], "2.0");
+        assert_eq!(result["id"], 7);
+        assert_eq!(result["error"]["code"], -32600);
+        assert_eq!(result["error"]["data"]["http_status"], 404);
+
+        let response =
+            super::invalid_session_post_response(Body::from(payload), payload.len() - 1).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(response.into_body(), 4096).await.expect("bounded response");
+        let result: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(result["status"], "error");
+        assert_eq!(result["error"], "Invalid or expired session ID.");
+        assert!(result.get("id").is_none());
+        assert!(result.get("jsonrpc").is_none());
     }
 
     #[tokio::test]
