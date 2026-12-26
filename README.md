@@ -59,6 +59,20 @@ Important boundaries:
 - Request IDs propagate across the MCP and gateway layers for audit/debugging.
 - Raw tokens and Authorization headers are not logged.
 
+## Preserve the administration boundary
+
+The [MCP server](kc-admin-mcp/src/main.rs) handles the client protocol.
+The [admin gateway](kc-admin-gateway/src/main.rs) mediates privileged
+Keycloak operations. Keep administrative credentials on the gateway side.
+A general-purpose MCP router cannot replace the gateway's checks on
+delegation, token exchange and the requested administrative operation.
+
+When changing HTTP or session handling, exercise an allowed read with a
+fixture realm. Repeat with the wrong audience, a different realm and
+insufficient privileges. Check that rejected requests make no administrative
+call. If either side disagrees about caller authority, restore the previous
+server and gateway configuration before re-enabling access.
+
 ## What You Get
 
 | Capability | Why it matters |
